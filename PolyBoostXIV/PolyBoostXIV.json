@@ -1,0 +1,8 @@
+{
+  "Author": "traugdor",
+  "Name": "PolyBoostXIV",
+  "Punchline": "Smoother base-game clothing.",
+  "Description": "Smooths the base-game head, body, hands, legs and feet gear you are wearing, through a Penumbra mod named PolyBoostXIV that grows as you wear things. Clothing replaced by your mods is left alone, and no game files are changed. Requires Penumbra.",
+  "ApplicableVersion": "any",
+  "Tags": [ "models", "penumbra" ]
+}
