@@ -1,3 +1,5 @@
+<img src="images/icon.png" alt="PolyBoostXIV icon" width="160">
+
 # PolyBoostXIV
 
 A Dalamud plugin for FINAL FANTASY XIV that smooths the base-game head, body, hands, legs and feet gear you are
