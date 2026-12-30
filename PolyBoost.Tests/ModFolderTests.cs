@@ -43,4 +43,33 @@ public sealed class ModFolderTests : IDisposable
         Assert.Equal("abc", JsonNode.Parse(File.ReadAllText(Path.Combine(root, "meta.json")))!["Identifier"]!.GetValue<string>());
         Assert.Equal(["now", "used"], Directory.GetDirectories(mod.FilesRoot).Select(Path.GetFileName).Order());
     }
+
+    [Fact]
+    public void GroupsOthersAddedSurviveAndTheirStaleRedirectsGo()
+    {
+        var mod = new ModFolder(root);
+        const string Legs = "chara/equipment/e0051/model/c0201e0051_dwn.mdl";
+        var first = new Dictionary<string, string> { [Top] = @"files\a\top.mdl", [Legs] = @"files\a\dwn.mdl" };
+        mod.Save(first);
+        // What Penumbra leaves once it has migrated the mod and another plugin has added a group.
+        File.Delete(Path.Combine(root, "default_mod.json"));
+        File.WriteAllText(Path.Combine(root, "meta.json"), $$"""
+            { "FileVersion": 4, "Identifier": "abc", "Name": "PolyBoostXIV", "DefaultData": { "Files": {} },
+              "Groups": [ { "Name": "Body", "Type": "Single", "Options": [ { "Name": "Off" },
+                { "Name": "Refit", "Files": { "{{Top}}": "Refit\\top.mdl", "{{Legs}}": "Refit\\dwn.mdl" } } ] } ] }
+            """);
+
+        mod.Save(new Dictionary<string, string> { [Top] = @"files\b\top.mdl", [Legs] = first[Legs] });
+
+        var meta = JsonNode.Parse(File.ReadAllText(Path.Combine(root, "meta.json")))!;
+        Assert.Equal(4, meta["FileVersion"]!.GetValue<int>());
+        Assert.Equal("abc", meta["Identifier"]!.GetValue<string>());
+        Assert.Equal(@"files\b\top.mdl", meta["DefaultData"]!["Files"]![Top]!.GetValue<string>());
+        var options = meta["Groups"]![0]!["Options"]!.AsArray();
+        Assert.Equal(2, options.Count);
+        var refit = options[1]!["Files"]!.AsObject();
+        Assert.False(refit.ContainsKey(Top));
+        Assert.True(refit.ContainsKey(Legs));
+        Assert.False(File.Exists(Path.Combine(root, "default_mod.json")));
+    }
 }

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Services;
@@ -10,7 +11,14 @@ using Booster = PolyBoost.Core.Booster;
 
 namespace PolyBoostXIV;
 
-internal sealed record Row(WornPiece Piece, string Name, string Status, bool Problem, int TrianglesBefore, int TrianglesAfter);
+internal enum Tone { Dim, Good, Warn }
+
+/// <summary>One worn piece as the window shows it. Modded means a mod supplies the model.</summary>
+internal sealed record Row(string Slot, string Item, string Name, string Status, Tone Tone, int TrianglesBefore, int TrianglesAfter,
+    bool Modded = false, string Mod = "")
+{
+    public bool Smoothed => TrianglesAfter > 0 && Tone == Tone.Good;
+}
 
 internal enum Block { None, NoPenumbra, ModsOff, Combat, Busy, NotLoggedIn }
 
@@ -19,6 +27,19 @@ internal sealed class Engine : IDisposable
 {
     private static readonly TimeSpan Settle = TimeSpan.FromSeconds(1.5);
     private static readonly TimeSpan BetweenRedraws = TimeSpan.FromSeconds(5);
+
+    /// <summary>One of the two Penumbra mods, with what it currently redirects.</summary>
+    private sealed class Layer(string name, int priority, HashSet<Guid> enabledIn)
+    {
+        public readonly string Name = name;
+        public readonly int Priority = priority;
+        public readonly HashSet<Guid> EnabledIn = enabledIn;
+        public ModFolder? Folder;
+        public Dictionary<string, string> Active = [];
+    }
+
+    /// <summary>The file a modded model was read from, and the mark of that version of it.</summary>
+    private sealed record SourceFile(string Path, string Stamp, string Mod);
 
     private readonly Configuration config;
     private readonly Penumbra penumbra;
@@ -30,12 +51,25 @@ internal sealed class Engine : IDisposable
     private readonly Action save;
     private readonly CancellationTokenSource disposed = new();
 
-    private ModFolder? mod;
-    private Dictionary<string, string> active = [];
+    // Low, so any mod of the user's that replaces the same model wins.
+    private readonly Layer baseMod;
+    // High, because it has to win over the mod its model was made from.
+    private readonly Layer inclusions;
+    // Only known for this run. Without its source, a redirect in the inclusions mod is dropped and made again.
+    private readonly ConcurrentDictionary<string, SourceFile> sources = new();
+
+    // Re-reading redraws the character, which makes other plugins change things, so it is not allowed to go on and on.
+    private readonly RateLimit rereads = new(3, TimeSpan.FromMinutes(1));
+    private string settingsMark = "";
+    private bool settingsTouched, sourceEdited;
+    private DateTime touchedAt;
+
     private Dictionary<string, string>? names;
     private long seen;
     private DateTime nextTick, changedAt = DateTime.UtcNow, lastRedraw;
     private bool dirty = true, working, showOriginal;
+    private int modChanges;
+    private Guid lastCollection;
 
     public IReadOnlyList<Row> Rows { get; private set; } = [];
     public Block Block { get; private set; }
@@ -43,12 +77,18 @@ internal sealed class Engine : IDisposable
     public bool Working => working;
     public bool ShowOriginal => showOriginal;
 
+    /// <summary>Set when mod settings changed too often to keep following them.</summary>
+    public bool Held { get; private set; }
+
     public Engine(Configuration config, Penumbra penumbra, IDataManager data, IFramework framework, ICondition condition,
         IObjectTable objects, IPluginLog log, Action save)
     {
         (this.config, this.penumbra, this.data, this.framework, this.condition, this.objects, this.log)
             = (config, penumbra, data, framework, condition, objects, log);
         this.save = save;
+        baseMod = new Layer(ModFolder.Name, -99, config.EnabledIn);
+        inclusions = new Layer(ModFolder.InclusionsName, 9999, config.IncludedIn);
+        penumbra.SettingChanged += OnModSettingChanged;
         framework.Update += Tick;
     }
 
@@ -65,10 +105,13 @@ internal sealed class Engine : IDisposable
         Refresh();
     }
 
-    /// <summary>Rebuilds what is worn from the base-game files.</summary>
+    /// <summary>Rebuilds what is worn from its source files.</summary>
     public void Restart()
     {
         showOriginal = false;
+        sources.Clear();
+        rereads.Reset();
+        Held = false;
         config.Generation++;
         save();
         Refresh();
@@ -78,8 +121,8 @@ internal sealed class Engine : IDisposable
     {
         try
         {
-            return mod != null && Directory.Exists(mod.FilesRoot)
-                ? new DirectoryInfo(mod.FilesRoot).EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length) : 0;
+            return new[] { baseMod, inclusions }.Where(l => l.Folder != null && Directory.Exists(l.Folder.FilesRoot))
+                .Sum(l => new DirectoryInfo(l.Folder!.FilesRoot).EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -87,17 +130,22 @@ internal sealed class Engine : IDisposable
         }
     }
 
-    /// <summary>Empties the mod. What is worn is then built again.</summary>
+    /// <summary>Empties the mods. What is worn is then built again.</summary>
     public void ClearCache()
     {
-        if (working || mod == null)
+        if (working)
             return;
         try
         {
-            active = [];
-            mod.Save(active);
-            penumbra.Load(ModFolder.Name);
-            mod.Prune(active, null);
+            foreach (var layer in new[] { baseMod, inclusions })
+            {
+                if (layer.Folder == null || !File.Exists(Path.Combine(layer.Folder.Root, "meta.json")))
+                    continue;
+                layer.Active = [];
+                layer.Folder.Save(layer.Active);
+                penumbra.Load(layer.Name);
+                layer.Folder.Prune(layer.Active, null);
+            }
         }
         catch (Exception e)
         {
@@ -107,16 +155,75 @@ internal sealed class Engine : IDisposable
         Restart();
     }
 
-    /// <summary>Turns the mod off, keeping it and its models, and redraws once.</summary>
+    private void OnModSettingChanged(int change, Guid collection, string mod)
+    {
+        const int temporaryMod = 6, edited = 7, temporarySetting = 8;
+        if (config.Included.Count == 0 || mod is ModFolder.Name or ModFolder.InclusionsName)
+            return;
+        // Sync plugins change temporary settings for other players all the time.
+        if (change is temporaryMod or temporarySetting && collection != lastCollection)
+            return;
+        if (collection != Guid.Empty && lastCollection != Guid.Empty && collection != lastCollection)
+            return;
+        sourceEdited |= change == edited && sources.Values.Any(s => s.Mod == mod);
+        settingsTouched = true;
+        touchedAt = DateTime.UtcNow;
+    }
+
+    private string SettingsMark() => penumbra.SettingsMark(lastCollection, ModFolder.Name, ModFolder.InclusionsName);
+
+    /// <summary>
+    /// Glamourer and others set the same mod options again on every redraw, so a change message alone means nothing.
+    /// Once things are quiet, included pieces are read again only if the settings really differ.
+    /// </summary>
+    private void CheckSettings()
+    {
+        if (!settingsTouched || working || DateTime.UtcNow - touchedAt < Settle)
+            return;
+        settingsTouched = false;
+        var edited = sourceEdited;
+        sourceEdited = false;
+        try
+        {
+            var mark = SettingsMark();
+            if (!edited && mark == settingsMark)
+                return;
+            settingsMark = mark;
+            ForgetSources();
+        }
+        catch (Exception e)
+        {
+            log.Debug(e, "Could not read the mod settings.");
+        }
+    }
+
+    /// <summary>What a mod supplies may have changed, so included pieces are read again.</summary>
+    private void ForgetSources()
+    {
+        if (!rereads.Allow(DateTime.UtcNow))
+        {
+            if (!Held)
+                log.Warning("Mod settings keep changing. Included pieces are not being re-read until Smooth again is pressed.");
+            Held = true;
+            return;
+        }
+        Held = false;
+        modChanges++;
+        sources.Clear();
+        Refresh();
+    }
+
+    /// <summary>Turns the mods off, keeping them and their models, and redraws once.</summary>
     private void Suspend()
     {
-        if (config.Suspended || config.EnabledIn.Count == 0)
+        if (config.Suspended || config.EnabledIn.Count + config.IncludedIn.Count == 0)
             return;
         try
         {
-            foreach (var collection in config.EnabledIn.ToArray())
-                try { penumbra.SetEnabled(collection, ModFolder.Name, false); }
-                catch (InvalidOperationException) { config.EnabledIn.Remove(collection); } // collection or mod deleted
+            foreach (var layer in new[] { baseMod, inclusions })
+                foreach (var collection in layer.EnabledIn.ToArray())
+                    try { penumbra.SetEnabled(collection, layer.Name, false, layer.Priority); }
+                    catch (InvalidOperationException) { layer.EnabledIn.Remove(collection); } // collection or mod deleted
             penumbra.RedrawPlayer();
             lastRedraw = DateTime.UtcNow;
             config.Suspended = true;
@@ -124,7 +231,7 @@ internal sealed class Engine : IDisposable
         }
         catch (Exception e)
         {
-            log.Debug(e, "Penumbra is not there to turn the mod off.");
+            log.Debug(e, "Penumbra is not there to turn the mods off.");
         }
     }
 
@@ -144,6 +251,7 @@ internal sealed class Engine : IDisposable
             return;
         }
 
+        CheckSettings();
         var fingerprint = Fingerprint();
         if (fingerprint != seen)
         {
@@ -159,12 +267,8 @@ internal sealed class Engine : IDisposable
             return;
         dirty = false;
         working = true;
-        var excluded = config.Excluded.Keys.ToHashSet();
-        var options = new BoostOptions
-        {
-            Strength = Math.Clamp(config.Strength, 0f, 1f), CreaseDegrees = Math.Clamp(config.CreaseDegrees, 0f, 180f),
-        };
-        _ = Task.Run(() => Update(excluded, options, disposed.Token));
+        var plan = new Plan(config);
+        _ = Task.Run(() => Update(plan, disposed.Token));
     }
 
     private Block FindBlock(long fingerprint)
@@ -173,6 +277,16 @@ internal sealed class Engine : IDisposable
         {
             if (!penumbra.ModsEnabled())
                 return Block.ModsOff;
+            if (fingerprint != 0 && config.Included.Count > 0)
+            {
+                var collection = penumbra.PlayerCollection();
+                if (collection != lastCollection)
+                {
+                    if (lastCollection != Guid.Empty)
+                        ForgetSources();
+                    lastCollection = collection;
+                }
+            }
         }
         catch (Exception)
         {
@@ -187,7 +301,7 @@ internal sealed class Engine : IDisposable
         return Block.None;
     }
 
-    /// <summary>Changes when any of the five clothing models on the player changes. 0 when there is no character to see.</summary>
+    /// <summary>Changes when any clothing or accessory model on the player changes. 0 when there is no character to see.</summary>
     private unsafe long Fingerprint()
     {
         var player = objects.LocalPlayer;
@@ -208,25 +322,61 @@ internal sealed class Engine : IDisposable
         return hash;
     }
 
-    private async Task Update(HashSet<string> excluded, BoostOptions options, CancellationToken token)
+    /// <summary>The settings as they were when a pass started, so changing them mid-pass cannot mix two sets.</summary>
+    private sealed class Plan(Configuration config)
+    {
+        private readonly float strength = config.Strength, crease = config.CreaseDegrees;
+        private readonly int generation = config.Generation;
+        private readonly Dictionary<string, (float, float)> items
+            = config.Items.ToDictionary(i => i.Key, i => (i.Value.Strength, i.Value.CreaseDegrees));
+
+        public readonly bool Accessories = config.Accessories;
+        public readonly HashSet<string> Excluded = [.. config.Excluded.Keys];
+        public readonly HashSet<string> Included = [.. config.Included.Where(i => i.Value.Enabled).Select(i => i.Key)];
+
+        public BoostOptions Options(string item)
+        {
+            var (s, c) = items.TryGetValue(item, out var own) ? own : (strength, crease);
+            return new BoostOptions { Strength = Math.Clamp(s, 0f, 1f), CreaseDegrees = Math.Clamp(c, 0f, 180f) };
+        }
+
+        public string Key(string gameVersion, string item)
+            => $"{Wardrobe.CacheKey(gameVersion, Options(item))}-{generation.ToString(CultureInfo.InvariantCulture)}";
+
+        /// <summary>True when an item is not to be smoothed at all.</summary>
+        public bool Skips(string slot, string item) => Excluded.Contains(item) || !Accessories && Wardrobe.IsAccessory(slot);
+    }
+
+    private static string? StampOf(string source)
+    {
+        if (!Path.IsPathRooted(source))
+            return Wardrobe.SourceStamp(source, 0, 0); // a mod that swaps in another game file
+        var file = new FileInfo(source);
+        return file.Exists ? Wardrobe.SourceStamp(source, file.Length, file.LastWriteTimeUtc.Ticks) : null;
+    }
+
+    private async Task Update(Plan plan, CancellationToken token)
     {
         try
         {
-            var (resources, modRoot) = await framework.RunOnFrameworkThread(() => (penumbra.PlayerResources(), penumbra.ModDirectory()));
+            var changesAtStart = modChanges;
+            var (resources, modRoot) = await framework.RunOnFrameworkThread(() =>
+            {
+                // Noted as the sources are first read, to compare against when something reports a change.
+                if (sources.IsEmpty && plan.Included.Count > 0)
+                {
+                    lastCollection = penumbra.PlayerCollection();
+                    settingsMark = SettingsMark();
+                }
+                return (penumbra.PlayerResources(), penumbra.ModDirectory());
+            });
             if (string.IsNullOrWhiteSpace(modRoot) || !Directory.Exists(modRoot))
                 throw new InvalidOperationException("Penumbra has no mod folder set.");
-            var folderPath = Path.Combine(modRoot, ModFolder.Name);
-            if (mod?.Root != folderPath)
-            {
-                mod = new ModFolder(folderPath);
-                active = mod.Load();
-            }
-            if (active.Count > 0 && !File.Exists(Path.Combine(mod.Root, "meta.json")))
-            {
-                active = []; // deleted in Penumbra, so start over
-                config.EnabledIn.Clear();
-            }
-            var worn = resources?.SelectMany(r => r.Value.Select(path => Wardrobe.Read(r.Key, path, mod.Root, excluded)))
+            Open(baseMod, modRoot);
+            Open(inclusions, modRoot);
+
+            var worn = resources?.SelectMany(r => r.Value.Select(path =>
+                    Wardrobe.Read(r.Key, path, baseMod.Folder!.Root, inclusions.Folder!.Root, plan.Excluded)))
                 .OfType<WornPiece>().OrderBy(p => Array.IndexOf(Wardrobe.Slots, p.Slot)).ToArray() ?? [];
             if (worn.Length == 0)
             {
@@ -235,53 +385,74 @@ internal sealed class Engine : IDisposable
             }
 
             var version = data.GameData.Repositories.TryGetValue("ffxiv", out var repository) ? repository.Version : "";
-            var key = $"{Wardrobe.CacheKey(version, options)}-{config.Generation.ToString(CultureInfo.InvariantCulture)}";
             var wanted = new Dictionary<string, string>();
+            var wantedIncluded = new Dictionary<string, string>();
             var rows = new List<Row>();
+            var again = false;
             foreach (var piece in worn)
             {
                 token.ThrowIfCancellationRequested();
-                var (status, problem, before, after) = ("", false, 0, 0);
-                if (piece.Kind is PieceKind.Original or PieceKind.Smoothed)
+                var name = Name(piece);
+                var modded = piece.Kind == PieceKind.Modded || piece.FromInclusions;
+                var mod = modded ? ModName(modRoot, piece) : "";
+                Row Plain(string status, Tone tone = Tone.Dim) => new(piece.Slot, piece.Item, name, status, tone, 0, 0, modded, mod);
+
+                if (piece.Kind == PieceKind.Unworn)
+                    rows.Add(Plain("Nothing worn"));
+                else if (!plan.Accessories && Wardrobe.IsAccessory(piece.Slot))
+                    rows.Add(Plain("Accessories are off"));
+                else if (plan.Excluded.Contains(piece.Item))
+                    rows.Add(Plain("Excluded"));
+                else if (modded && !plan.Included.Contains(piece.Item))
                 {
-                    var relative = ModFolder.Relative(key, piece.GamePath);
-                    var file = mod.Full(relative);
-                    var counts = file + ".count";
-                    if (!File.Exists(file) || !File.Exists(counts))
+                    again |= piece.FromInclusions;
+                    rows.Add(Plain("Modded, left alone"));
+                }
+                else if (modded)
+                {
+                    SourceFile? source;
+                    if (!piece.FromInclusions)
+                        source = StampOf(piece.Source) is { } stamp ? new SourceFile(piece.Source, stamp, mod) : null;
+                    else if (sources.TryGetValue(piece.GamePath, out source) && StampOf(source.Path) != source.Stamp)
+                        source = null;
+                    if (source == null)
                     {
-                        var result = data.GetFile(piece.GamePath) is { } original ? Booster.Run(original.Data, options) : null;
-                        if (result?.Output is { } output)
-                        {
-                            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-                            await File.WriteAllBytesAsync(file, output, token);
-                            await File.WriteAllTextAsync(counts, FormattableString.Invariant($"{result.Before!.Triangles} {result.After!.Triangles}"), token);
-                        }
-                        else
-                        {
-                            (status, problem) = (result?.Status == "refused" ? "Can't smooth this one" : "Failed its safety checks", true);
-                            LastError = $"{piece.GamePath}: {result?.Code} {result?.Message ?? "not a base-game file"}";
-                            log.Warning(LastError);
-                        }
+                        // Our redirect hides the mod, so it has to go before the mod's file can be read again.
+                        sources.TryRemove(piece.GamePath, out _);
+                        again = true;
+                        rows.Add(Plain("Re-reading after a mod change"));
+                        continue;
                     }
-                    if (!problem)
+                    sources[piece.GamePath] = source;
+                    var relative = ModFolder.Relative($"{plan.Key(version, piece.Item)}-m{source.Stamp}", piece.GamePath);
+                    var built = await Build(inclusions, relative, piece, source.Path, plan.Options(piece.Item), token);
+                    if (built is var (before, after))
                     {
-                        var numbers = (await File.ReadAllTextAsync(counts, token)).Split(' ');
-                        (before, after) = (int.Parse(numbers[0], CultureInfo.InvariantCulture), int.Parse(numbers[1], CultureInfo.InvariantCulture));
-                        // A piece that was already in the mod and still shows the original is being overridden or ignored.
-                        var ignored = piece.Kind == PieceKind.Original && !config.Suspended
-                            && active.GetValueOrDefault(piece.GamePath) == relative;
-                        wanted[piece.GamePath] = relative;
-                        (status, problem) = ignored ? ("In the mod, not showing", true) : ("Smoothed", false);
+                        wantedIncluded[piece.GamePath] = relative;
+                        // Already redirected and the mod's own file still shows: something with a higher priority wins.
+                        var ignored = !piece.FromInclusions && !config.Suspended
+                            && inclusions.Active.GetValueOrDefault(piece.GamePath) == relative;
+                        rows.Add(new Row(piece.Slot, piece.Item, name, ignored ? "In the mod, not showing" : "Smoothed",
+                            ignored ? Tone.Warn : Tone.Good, before, after, true, ModName(modRoot, source.Path)));
                     }
+                    else
+                        rows.Add(Plain("Can't smooth this one", Tone.Warn));
                 }
                 else
-                    status = piece.Kind switch
+                {
+                    var relative = ModFolder.Relative(plan.Key(version, piece.Item), piece.GamePath);
+                    var built = await Build(baseMod, relative, piece, piece.GamePath, plan.Options(piece.Item), token);
+                    if (built is var (before, after))
                     {
-                        PieceKind.Modded => "Modded, left alone",
-                        PieceKind.Excluded => "Excluded",
-                        _ => "Nothing worn",
-                    };
-                rows.Add(new Row(piece, Name(piece), status, problem, before, after));
+                        var ignored = piece.Kind == PieceKind.Original && !config.Suspended
+                            && baseMod.Active.GetValueOrDefault(piece.GamePath) == relative;
+                        wanted[piece.GamePath] = relative;
+                        rows.Add(new Row(piece.Slot, piece.Item, name, ignored ? "In the mod, not showing" : "Smoothed",
+                            ignored ? Tone.Warn : Tone.Good, before, after));
+                    }
+                    else
+                        rows.Add(Plain("Can't smooth this one", Tone.Warn));
+                }
             }
 
             await framework.RunOnFrameworkThread(() =>
@@ -289,40 +460,18 @@ internal sealed class Engine : IDisposable
                 token.ThrowIfCancellationRequested();
                 if (!config.Enabled || showOriginal)
                     return;
-                if (config.WaitForCombat && condition[ConditionFlag.InCombat])
+                if (changesAtStart != modChanges || config.WaitForCombat && condition[ConditionFlag.InCombat])
                 {
                     Refresh();
                     return;
                 }
-                var collection = penumbra.PlayerCollection();
-                if (collection == Guid.Empty)
-                    throw new InvalidOperationException("Your character has no Penumbra collection assigned.");
-
-                // Entries made with other settings or an older game version are dropped.
-                var current = active.Where(p => p.Value == ModFolder.Relative(key, p.Key)).ToDictionary(p => p.Key, p => p.Value);
-                var next = Wardrobe.NewRedirects(current, wanted, excluded) ?? (current.Count != active.Count ? current : null);
-                var enable = config.Suspended || !config.EnabledIn.Contains(collection);
-                if (next == null && (!enable || active.Count == 0))
-                    return;
-                if (next != null)
+                Apply(plan, version, wanted, wantedIncluded);
+                if (again)
                 {
-                    mod.Save(next);
-                    penumbra.Load(ModFolder.Name);
-                    active = next;
+                    // Come back soon, so the unsmoothed model only shows briefly.
+                    lastRedraw = DateTime.UtcNow - BetweenRedraws + TimeSpan.FromSeconds(2);
+                    Refresh();
                 }
-                // Turned on once per collection. After that the user's own choice in Penumbra stands.
-                if (enable)
-                {
-                    foreach (var one in config.Suspended ? config.EnabledIn.Append(collection).Distinct().ToArray() : [collection])
-                        try { penumbra.SetEnabled(one, ModFolder.Name, true); }
-                        catch (InvalidOperationException) when (one != collection) { config.EnabledIn.Remove(one); }
-                    config.EnabledIn.Add(collection);
-                    config.Suspended = false;
-                    save();
-                }
-                lastRedraw = DateTime.UtcNow;
-                penumbra.RedrawPlayer();
-                mod.Prune(active, key);
             });
             Rows = rows;
         }
@@ -340,6 +489,109 @@ internal sealed class Engine : IDisposable
         }
     }
 
+    private static void Open(Layer layer, string modRoot)
+    {
+        var path = Path.Combine(modRoot, layer.Name);
+        if (layer.Folder?.Root != path)
+        {
+            layer.Folder = new ModFolder(path, layer.Name);
+            layer.Active = layer.Folder.Load();
+        }
+        if ((layer.Active.Count > 0 || layer.EnabledIn.Count > 0) && !File.Exists(Path.Combine(path, "meta.json")))
+        {
+            layer.Active = []; // deleted in Penumbra, so start over
+            layer.EnabledIn.Clear();
+        }
+    }
+
+    /// <summary>Makes sure the smoothed file exists. Returns its triangle counts, or null if the model cannot be smoothed.</summary>
+    private async Task<(int Before, int After)?> Build(Layer layer, string relative, WornPiece piece, string source, BoostOptions options,
+        CancellationToken token)
+    {
+        var file = layer.Folder!.Full(relative);
+        var counts = file + ".count";
+        if (!File.Exists(file) || !File.Exists(counts))
+        {
+            var original = Path.IsPathRooted(source) ? await File.ReadAllBytesAsync(source, token) : data.GetFile(source)?.Data;
+            var result = original != null ? Booster.Run(original, options) : null;
+            if (result?.Output is not { } output)
+            {
+                LastError = $"{piece.GamePath}: {result?.Code} {result?.Message ?? "the model could not be read"}";
+                log.Warning(LastError);
+                return null;
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            await File.WriteAllBytesAsync(file, output, token);
+            await File.WriteAllTextAsync(counts, FormattableString.Invariant($"{result.Before!.Triangles} {result.After!.Triangles}"), token);
+        }
+        var numbers = (await File.ReadAllTextAsync(counts, token)).Split(' ');
+        return (int.Parse(numbers[0], CultureInfo.InvariantCulture), int.Parse(numbers[1], CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>Writes whatever changed in the two mods, turns them on where needed, and redraws once.</summary>
+    private void Apply(Plan plan, string version, Dictionary<string, string> wanted, Dictionary<string, string> wantedIncluded)
+    {
+        var collection = penumbra.PlayerCollection();
+        if (collection == Guid.Empty)
+            throw new InvalidOperationException("Your character has no Penumbra collection assigned.");
+
+        // Entries made with other settings, another game version or an unknown source are dropped.
+        var changed = Write(baseMod, wanted, (path, file) => Wardrobe.Parse(path) is not var (slot, item, _)
+            || plan.Skips(slot, item) || file != ModFolder.Relative(plan.Key(version, item), path));
+        changed |= Write(inclusions, wantedIncluded, (path, file) => Wardrobe.Parse(path) is not var (slot, item, _)
+            || plan.Skips(slot, item) || !plan.Included.Contains(item)
+            || !sources.TryGetValue(path, out var source)
+            || file != ModFolder.Relative($"{plan.Key(version, item)}-m{source.Stamp}", path));
+
+        foreach (var layer in new[] { baseMod, inclusions })
+        {
+            var resume = config.Suspended && layer.EnabledIn.Count > 0;
+            // Turned on once per collection. After that the user's own choice in Penumbra stands.
+            var enable = layer.Active.Count > 0 && !layer.EnabledIn.Contains(collection);
+            if (!resume && !enable)
+                continue;
+            foreach (var one in (resume ? layer.EnabledIn.ToArray() : []).Append(collection).Distinct().ToArray())
+                try
+                {
+                    penumbra.SetEnabled(one, layer.Name, true, layer.Priority);
+                    layer.EnabledIn.Add(one);
+                }
+                catch (InvalidOperationException) when (one != collection) { layer.EnabledIn.Remove(one); }
+            changed = true;
+        }
+
+        if (!changed)
+            return;
+        config.Suspended = false;
+        save();
+        lastRedraw = DateTime.UtcNow;
+        penumbra.RedrawPlayer();
+        foreach (var layer in new[] { baseMod, inclusions })
+            layer.Folder!.Prune(layer.Active, null);
+    }
+
+    private bool Write(Layer layer, Dictionary<string, string> wanted, Func<string, string, bool> drop)
+    {
+        if (Wardrobe.NewRedirects(layer.Active, wanted, drop) is not { } next)
+            return false;
+        layer.Folder!.Save(next);
+        penumbra.Load(layer.Name);
+        layer.Active = next;
+        return true;
+    }
+
+    private static string ModName(string modRoot, WornPiece piece) => piece.FromInclusions ? "" : ModName(modRoot, piece.Source);
+
+    /// <summary>The folder under Penumbra's mod folder that a file came from.</summary>
+    private static string ModName(string modRoot, string source)
+    {
+        if (!Path.IsPathRooted(source))
+            return "a file swap";
+        var relative = Path.GetRelativePath(modRoot, source);
+        return relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative)
+            ? "a temporary mod" : relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+    }
+
     private string Name(WornPiece piece)
     {
         if (names == null)
@@ -349,12 +601,13 @@ internal sealed class Engine : IDisposable
             {
                 if (item.EquipSlotCategory.RowId == 0 || item.EquipSlotCategory.ValueNullable is not { } c)
                     continue;
-                var slot = c.Head == 1 ? "met" : c.Body == 1 ? "top" : c.Gloves == 1 ? "glv" : c.Legs == 1 ? "dwn" : c.Feet == 1 ? "sho" : null;
+                var slot = c.Head == 1 ? "met" : c.Body == 1 ? "top" : c.Gloves == 1 ? "glv" : c.Legs == 1 ? "dwn" : c.Feet == 1 ? "sho"
+                    : c.Ears == 1 ? "ear" : c.Neck == 1 ? "nek" : c.Wrists == 1 ? "wrs" : c.FingerR == 1 || c.FingerL == 1 ? "rir" : null;
                 var name = item.Name.ExtractText();
                 var set = (int)(item.ModelMain & 0xFFFF);
                 if (slot == null || set == 0 || name.Length == 0)
                     continue;
-                var key = $"e{set:D4}_{slot}";
+                var key = Wardrobe.ItemKey(set, slot);
                 found[key] = found.TryGetValue(key, out var now) ? (now.Name, now.More + 1) : (name, 0);
             }
             names = found.ToDictionary(f => f.Key, f => f.Value.More == 0 ? f.Value.Name : $"{f.Value.Name} (+{f.Value.More} alike)");
@@ -365,6 +618,21 @@ internal sealed class Engine : IDisposable
     public void Dispose()
     {
         framework.Update -= Tick;
-        disposed.Cancel(); // the mod stays, so the smoothing carries on without the plugin
+        penumbra.SettingChanged -= OnModSettingChanged;
+        disposed.Cancel();
+        // The base-game mod stays, so that smoothing carries on without the plugin. Inclusions would go stale and hide
+        // later changes to the mods they were made from, so they are emptied and made again next time.
+        try
+        {
+            if (inclusions.Active.Count > 0 && inclusions.Folder != null)
+            {
+                inclusions.Folder.Save(new Dictionary<string, string>());
+                penumbra.Load(inclusions.Name);
+            }
+        }
+        catch (Exception e)
+        {
+            log.Debug(e, "Could not empty the inclusions mod.");
+        }
     }
 }
